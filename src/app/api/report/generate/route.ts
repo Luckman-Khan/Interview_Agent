@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { logDetailedError, safeUrlHost } from "@/lib/debug";
 import { getGeminiModel, interviewReportSchema } from "@/lib/gemini";
+import { langSmithMetadata, textStats, traceableIfConfigured } from "@/lib/langsmith";
 import { ensureRedisConnection } from "@/lib/redis";
 import { getSupabaseServerClient } from "@/lib/supabase";
 import type { InterviewBlueprint, InterviewReport } from "@/types";
@@ -101,6 +102,37 @@ Keep the JSON concise and do not include markdown.`;
   return JSON.parse(extractJsonPayload(response.response.text())) as InterviewReport;
 }
 
+const generateReportWithTrace = traceableIfConfigured(generateReport, {
+  name: "generate_interview_report",
+  run_type: "llm",
+  tags: ["gemini", "report"],
+  metadata: langSmithMetadata({
+    route: "/api/report/generate",
+    provider: "google",
+    model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+  }),
+  processInputs: (inputs) => {
+    const [jdText, blueprint, transcript, conciseMode] = inputs.args;
+
+    return {
+      jd_text: textStats(jdText),
+      transcript: textStats(transcript),
+      blueprint_topics_count: blueprint.topics_to_cover?.length ?? 0,
+      blueprint_skill_gaps_count: blueprint.skill_gaps?.length ?? 0,
+      concise_mode: Boolean(conciseMode),
+      redaction:
+        "Raw job description and interview transcript text are not stored in LangSmith.",
+    };
+  },
+  processOutputs: (report) => ({
+    overall_score: report.overall_score,
+    strengths_count: report.strengths?.length ?? 0,
+    weaknesses_count: report.weaknesses?.length ?? 0,
+    topics_covered_count: report.topics_covered?.length ?? 0,
+    topics_missed_count: report.topics_missed?.length ?? 0,
+  }),
+});
+
 export async function POST(request: Request) {
   try {
     const body = (await request.json()) as { sessionId?: string };
@@ -177,7 +209,7 @@ export async function POST(request: Request) {
     let report: InterviewReport;
 
     try {
-      report = await generateReport(primaryJdText, blueprint, primaryTranscript);
+      report = await generateReportWithTrace(primaryJdText, blueprint, primaryTranscript);
     } catch (primaryError) {
       const message =
         primaryError instanceof Error ? primaryError.message : "Report generation failed.";
@@ -186,7 +218,7 @@ export async function POST(request: Request) {
         throw primaryError;
       }
 
-      report = await generateReport(
+      report = await generateReportWithTrace(
         fallbackJdText,
         blueprint,
         fallbackTranscript,

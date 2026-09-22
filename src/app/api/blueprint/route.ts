@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { logDetailedError, safeUrlHost } from "@/lib/debug";
 import { getGeminiModel, interviewBlueprintSchema } from "@/lib/gemini";
+import { langSmithMetadata, textStats, traceableIfConfigured } from "@/lib/langsmith";
 import { ensureRedisConnection } from "@/lib/redis";
 import { getSupabaseServerClient } from "@/lib/supabase";
 import type { InterviewBlueprint, RedisInterviewState } from "@/types";
@@ -41,35 +42,21 @@ function extractJsonPayload(text: string) {
 }
 
 function normalizeOpeningQuestion(blueprint: InterviewBlueprint) {
-  const question = blueprint.opening_question;
-  const trimmed = question?.trim() ?? "";
-  const lower = trimmed.toLowerCase();
-  const primaryTopic = blueprint.topics_to_cover[0]?.trim();
-  const secondaryTopic = blueprint.topics_to_cover[1]?.trim();
+  const question = blueprint.opening_question?.trim();
 
-  const derivedTopics = [primaryTopic, secondaryTopic].filter(
-    (topic): topic is string => Boolean(topic),
-  );
-
+  // If question is missing, too long (> 180 chars), contains multiple sentences/questions,
+  // or attempts to cram multiple topics into the opener, fall back to a clean, single-focused welcome
   if (
-    !trimmed ||
-    lower.includes("project") ||
-    lower.includes("built") ||
-    lower.includes("developed") ||
-    lower.includes("tell me about your project")
+    !question ||
+    question.length > 180 ||
+    question.split("?").length > 2 ||
+    question.toLowerCase().includes("particularly your experience with") ||
+    question.toLowerCase().includes("tell me about your project")
   ) {
-    if (derivedTopics.length >= 2) {
-      return `To begin, could you briefly introduce yourself and walk me through your background in ${derivedTopics[0]} and ${derivedTopics[1]}?`;
-    }
-
-    if (derivedTopics.length === 1) {
-      return `To begin, could you briefly introduce yourself and tell me about your core skills in ${derivedTopics[0]}?`;
-    }
-
-    return "To begin, could you briefly introduce yourself and walk me through the core skills you feel are most relevant for this role?";
+    return "Welcome! Thanks for taking the time to speak with me today. To get us started, could you briefly introduce yourself and give a high-level overview of your background?";
   }
 
-  return trimmed;
+  return question;
 }
 
 async function generateBlueprint(
@@ -78,7 +65,7 @@ async function generateBlueprint(
   conciseMode = false,
 ) {
   const model = getGeminiModel(
-    "You are an expert HR interviewer preparing for a job interview. Return valid JSON only.",
+    "You are an expert technical interviewer preparing a structured job interview blueprint. Return valid JSON only.",
     "gemini-3.1-flash-lite",
   );
 
@@ -90,11 +77,11 @@ Job Description Summary:
 ${jdText}
 
 Return one compact JSON object with exactly these rules:
-- role_summary: 1 sentence
-- topics_to_cover: exactly 5 short strings
+- role_summary: 1 sentence summarizing the core objective of the role
+- topics_to_cover: exactly 5 topics arranged in a natural conversational arc (1: foundational experience & core stack, 2: architecture & technical implementation, 3: complex problem-solving & trade-offs, 4: edge cases, bottlenecks or scaling, 5: situational decision-making & leadership/team dynamics)
 - skill_gaps: up to 3 short strings
 - red_flags: up to 2 short strings
-- opening_question: exactly 1 easy, generic opening interview question about the candidate's background and core skills, not about any specific project, company, or internship
+- opening_question: exactly ONE simple, warm, welcoming question inviting the candidate to introduce themselves and give a brief overview of their background. Do NOT list multiple technologies, libraries, or architectures in this opening question.
 - difficulty_progression: exactly "easy -> medium -> hard -> scenario"
 - total_questions_target: exactly 8
 
@@ -107,17 +94,19 @@ ${jdText}
 
 Generate a compact interview blueprint as JSON with exactly these fields:
 {
-  "role_summary": "one sentence",
-  "topics_to_cover": ["exactly 5 concise topics"],
-  "skill_gaps": ["up to 3 concise skill gaps"],
-  "red_flags": ["up to 2 concise probe points"],
-  "opening_question": "one easy, generic opening interview question about the candidate's background and core skills, not about any specific project, company, or internship",
+  "role_summary": "one concise sentence summarizing the core objective of the role",
+  "topics_to_cover": [
+    "5 topics arranged in natural conversational arc: 1. Foundational experience & core stack, 2. Technical implementation & architecture, 3. Critical problem solving & trade-offs, 4. Edge cases & scaling bottlenecks, 5. Situational decisions & team collaboration"
+  ],
+  "skill_gaps": ["up to 3 concise skill gaps to gently probe"],
+  "red_flags": ["up to 2 subtle watch points to verify"],
+  "opening_question": "exactly ONE simple, warm opening question asking the candidate to introduce themselves and share a high-level overview of their background. Must not mention specific technologies or projects.",
   "difficulty_progression": "easy -> medium -> hard -> scenario",
   "total_questions_target": 8
 }
 
 Keep the JSON concise and do not include markdown.
-The opening_question must be broad, friendly, and skills-focused.`;
+The opening_question must be simple, conversational, and single-topic.`;
 
   const streamResult = await model.generateContentStream({
     contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -143,6 +132,34 @@ The opening_question must be broad, friendly, and skills-focused.`;
     opening_question: normalizeOpeningQuestion(blueprint),
   };
 }
+
+const generateBlueprintWithTrace = traceableIfConfigured(generateBlueprint, {
+  name: "generate_interview_blueprint",
+  run_type: "llm",
+  tags: ["gemini", "blueprint"],
+  metadata: langSmithMetadata({
+    route: "/api/blueprint",
+    provider: "google",
+    model: "gemini-3.1-flash-lite",
+  }),
+  processInputs: (inputs) => {
+    const [cvText, jdText, conciseMode] = inputs.args;
+
+    return {
+      cv_text: textStats(cvText),
+      jd_text: textStats(jdText),
+      concise_mode: Boolean(conciseMode),
+      redaction: "Raw CV and job description text are not stored in LangSmith.",
+    };
+  },
+  processOutputs: (blueprint) => ({
+    role_summary: blueprint.role_summary,
+    topics_to_cover_count: blueprint.topics_to_cover?.length ?? 0,
+    skill_gaps_count: blueprint.skill_gaps?.length ?? 0,
+    red_flags_count: blueprint.red_flags?.length ?? 0,
+    total_questions_target: blueprint.total_questions_target,
+  }),
+});
 
 export async function POST(request: Request) {
   try {
@@ -178,7 +195,7 @@ export async function POST(request: Request) {
     let blueprint: InterviewBlueprint;
 
     try {
-      blueprint = await generateBlueprint(primaryCvText, primaryJdText);
+      blueprint = await generateBlueprintWithTrace(primaryCvText, primaryJdText);
     } catch (primaryError) {
       const message =
         primaryError instanceof Error ? primaryError.message : "Blueprint generation failed.";
@@ -187,7 +204,7 @@ export async function POST(request: Request) {
         throw primaryError;
       }
 
-      blueprint = await generateBlueprint(fallbackCvText, fallbackJdText, true);
+      blueprint = await generateBlueprintWithTrace(fallbackCvText, fallbackJdText, true);
     }
 
     const { error: updateError } = await supabase

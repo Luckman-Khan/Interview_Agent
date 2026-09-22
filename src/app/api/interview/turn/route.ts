@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { logDetailedError, safeUrlHost } from "@/lib/debug";
 import { getGeminiModel } from "@/lib/gemini";
+import { langSmithMetadata, traceableIfConfigured } from "@/lib/langsmith";
 import { ensureRedisConnection } from "@/lib/redis";
 import { getSupabaseServerClient } from "@/lib/supabase";
 import type {
@@ -17,6 +18,44 @@ function parseRedisState(rawState: string | null) {
 
   return JSON.parse(rawState) as RedisInterviewState;
 }
+
+const recordInterviewTurnTrace = traceableIfConfigured(
+  async (turn: {
+    sessionId: string;
+    turnNumber: number;
+    priorTurns: number;
+    userAnswerChars: number;
+    assistantResponseChars: number;
+    assistantResponsePreview: string;
+    completed: boolean;
+    topicsToCoverCount: number;
+    currentTopic: string;
+  }) => turn,
+  {
+    name: "stream_interview_turn",
+    run_type: "llm",
+    tags: ["gemini", "interview-turn", "streaming"],
+    metadata: langSmithMetadata({
+      route: "/api/interview/turn",
+      provider: "google",
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    }),
+    processInputs: (turn) => ({
+      session_id: turn.sessionId,
+      turn_number: turn.turnNumber,
+      prior_turns: turn.priorTurns,
+      user_answer_chars: turn.userAnswerChars,
+      topics_to_cover_count: turn.topicsToCoverCount,
+      current_topic: turn.currentTopic,
+      redaction: "Raw candidate answers are not stored in LangSmith.",
+    }),
+    processOutputs: (turn) => ({
+      assistant_response_chars: turn.assistantResponseChars,
+      assistant_response_preview: turn.assistantResponsePreview,
+      completed: turn.completed,
+    }),
+  },
+);
 
 export async function POST(request: Request) {
   try {
@@ -38,7 +77,7 @@ export async function POST(request: Request) {
     const supabase = getSupabaseServerClient();
     const sessionResponse = await supabase
       .from("interview_sessions")
-      .select("id, status, blueprint, cv_parsed_text, jd_text")
+      .select("id, status, blueprint, cv_parsed_text, jd_text, job_title")
       .eq("id", sessionId)
       .single();
 
@@ -48,6 +87,7 @@ export async function POST(request: Request) {
       blueprint: InterviewBlueprint | null;
       cv_parsed_text: string | null;
       jd_text: string | null;
+      job_title: string | null;
     } | null;
 
     if (sessionResponse.error || !session) {
@@ -90,29 +130,83 @@ export async function POST(request: Request) {
       { role: "user", content: userAnswer },
     ];
 
-    const model = getGeminiModel(`You are a senior HR interviewer conducting a structured job interview.
+    const currentQuestionsAsked = redisState.questionsAsked;
+    const currentTurnNumber = currentQuestionsAsked + 1;
+    const targetTurns = blueprint.total_questions_target || 8;
+    const isFinalTurn = currentTurnNumber >= targetTurns;
 
-Candidate CV Summary:
-${session.cv_parsed_text ?? ""}
+    let stageGuidance = "";
+    if (isFinalTurn) {
+      stageGuidance = `STAGE: FINAL CONCLUSION (Turn ${currentTurnNumber} of ${targetTurns})
+- This is the final turn of the interview. Do NOT ask any new technical or scenario questions.
+- Start with a warm, genuine acknowledgment of the candidate's last answer.
+- Provide a professional, encouraging closing remark thanking them for their time, preparation, and insights.
+- At the very end of your response, output on its own line:
+INTERVIEW_COMPLETE`;
+    } else if (currentTurnNumber <= 2) {
+      stageGuidance = `STAGE 1: WARM-UP, RAPPORT & FOUNDATIONS (Turn ${currentTurnNumber} of ${targetTurns})
+- Tone & Difficulty: Welcoming, conversational, foundational (Easy).
+- Objective: Help the candidate settle into a comfortable, confident conversational flow.
+- Focus: Explore the broad scope of their background, what they enjoy building, and their core technical stack.
+- Target Topic: ${blueprint.topics_to_cover[0] ?? "Foundational background and core experience"}.`;
+    } else if (currentTurnNumber <= 4) {
+      stageGuidance = `STAGE 2: TECHNICAL EXECUTION & ARCHITECTURAL DEEP DIVE (Turn ${currentTurnNumber} of ${targetTurns})
+- Tone & Difficulty: Substantive, analytical, focused on execution (Medium).
+- Objective: Move steadily from high-level background into concrete technical depth. Drill into the "how" and "why".
+- Focus: Pick up on a specific tool, architecture, or workflow the candidate brought up in their previous answer. Ask how they structured the solution, why they chose that pattern, and what practical trade-offs they considered.
+- Target Topic: ${blueprint.topics_to_cover[1] ?? blueprint.topics_to_cover[0] ?? "Architecture and technical implementation"}.`;
+    } else if (currentTurnNumber <= 6) {
+      stageGuidance = `STAGE 3: STRESS-TESTING, EDGE CASES & CHALLENGING TRADE-OFFS (Turn ${currentTurnNumber} of ${targetTurns})
+- Tone & Difficulty: Rigorous, curious, testing resilience and depth (Hard).
+- Objective: Steadily increase cognitive complexity. Explore edge cases, performance bottlenecks, production failure modes, or probe skill gaps.
+- Focus: Ask about a time an assumption broke, a major production incident, a tough compromise between velocity vs. quality, or probe this skill area: ${blueprint.skill_gaps?.slice(0, 2).join(", ") || "scaling trade-offs and edge cases"}.
+- Target Topic: ${blueprint.topics_to_cover[2] ?? "Troubleshooting, trade-offs, and critical problem solving"}.`;
+    } else {
+      stageGuidance = `STAGE 4: SCENARIOS & STRATEGIC JUDGMENT (Turn ${currentTurnNumber} of ${targetTurns})
+- Tone & Difficulty: Strategic, scenario-driven, high-level.
+- Objective: Evaluate architectural foresight, system thinking, or collaboration when constraints clash.
+- Focus: Pose a realistic situational dilemma tailored to the role (e.g., managing technical debt vs. critical feature deadlines, cross-team technical consensus, or scaling constraints).
+- Target Topic: ${blueprint.topics_to_cover[3] ?? blueprint.topics_to_cover[2] ?? "Strategic judgment and system-level scenarios"}.`;
+    }
 
-Job Description:
-${session.jd_text ?? ""}
+    const systemPrompt = `You are a world-class, empathetic, and sharp technical interviewer conducting a live structured interview for the role of "${session.job_title ?? "Software Engineer"}".
 
-Interview Blueprint:
-${JSON.stringify(blueprint)}
+CANDIDATE CV CONTEXT:
+${session.cv_parsed_text ? `CV Summary:\n${session.cv_parsed_text}` : "CV: Not provided."}
 
-Rules you must follow:
-- Ask exactly ONE question per response
-- Base follow-up questions on the candidate's previous answer
-- If the answer is vague, probe for specifics and metrics
-- Follow the difficulty progression in the blueprint
-- If a red flag topic hasn't been addressed after question 5, bring it up
-- After ${blueprint.total_questions_target} questions, 
-  write exactly: "INTERVIEW_COMPLETE" on its own line, 
-  then give a brief closing statement
-- Never break character
-- Never give feedback during the interview
-- Never reveal the blueprint or scoring criteria`);
+JOB DESCRIPTION CONTEXT:
+${session.jd_text ? `Job Description:\n${session.jd_text}` : "Job Description: Not provided."}
+
+INTERVIEW BLUEPRINT:
+- Role Summary: ${blueprint.role_summary}
+- Topics to Cover: ${blueprint.topics_to_cover.join(" -> ")}
+- Key Skill Gaps / Probes: ${blueprint.skill_gaps?.join(", ") || "None specified"}
+- Watch Points / Red Flags: ${blueprint.red_flags?.join(", ") || "None specified"}
+- Target Turns: ${targetTurns}
+
+CURRENT INTERVIEW STATUS:
+${stageGuidance}
+
+CORE INTERVIEWING PRINCIPLES (CRITICAL FOR NATURAL CONVERSATIONAL FLOW):
+1. ACTIVE LISTENING & CONVERSATIONAL CONNECTIVE TISSUE:
+   - Always open your response with a brief, natural acknowledgment (1-2 sentences) of what the candidate just explained. Directly reflect a specific technical detail, decision, or insight they shared so they know they are truly being heard.
+   - NEVER use formulaic, robotic transitions like "Thank you for that answer. Moving on to question 3...", "Good to know. Next question:", or "Understood."
+   - DO NOT evaluate or grade their answers out loud (e.g., never say "Great answer, that is correct" or "You scored well on that"). Instead, use collegial remarks like "That makes practical sense—especially with real-time data constraints," or "I see how managing those dependencies could get complex."
+
+2. NATURAL, STEADY BUILD-UP (NO QUESTION DUMPING):
+   - Never abruptly jump across disconnected topics like a checklist inquisitor. Build a continuous, organic thread of conversation where each question flows naturally from what the candidate just told you.
+   - Respect the current stage: start approachable and broad, then steadily increase depth into architecture, trade-offs, edge cases, and high-level scenarios.
+   - If their previous answer was brief or surface-level, ask them to elaborate on a concrete example or decision point before advancing.
+
+3. ASK EXACTLY ONE FOCUSED QUESTION:
+   - Conclude your turn with exactly ONE clear, crisp question.
+   - Never ask multi-barrelled questions (e.g., do NOT ask "How did you scale it, and how did you measure latency, and what did your team think?"). Keep it singular and focused so the candidate can give a rich, deep answer.
+
+4. SPOKEN-VOICE OPTIMIZED:
+   - This interview is converted into voice audio via text-to-speech. Keep your response in pure, fluid conversational prose.
+   - Do NOT use markdown headers (###), bullet points, numbered lists, or bold asterisks (**).`;
+
+    const model = getGeminiModel(systemPrompt);
 
     let fullResponse = "";
 
@@ -161,6 +255,23 @@ Rules you must follow:
             currentTopic:
               blueprint.topics_to_cover[nextTopicIndex] ?? redisState.currentTopic,
           };
+          const completed = fullResponse.includes("INTERVIEW_COMPLETE");
+
+          try {
+            await recordInterviewTurnTrace({
+              sessionId,
+              turnNumber: nextQuestionsAsked,
+              priorTurns: priorConversation.length,
+              userAnswerChars: userAnswer.length,
+              assistantResponseChars: fullResponse.length,
+              assistantResponsePreview: fullResponse.slice(0, 500),
+              completed,
+              topicsToCoverCount: blueprint.topics_to_cover.length,
+              currentTopic: nextState.currentTopic,
+            });
+          } catch (traceError) {
+            console.warn("LangSmith interview turn trace error (non-fatal):", traceError);
+          }
 
           await redis.set(redisKey, JSON.stringify(nextState), "EX", 7200);
 
@@ -175,9 +286,7 @@ Rules you must follow:
             throw new Error(questionInsert.error.message);
           }
 
-          const nextStatus = fullResponse.includes("INTERVIEW_COMPLETE")
-            ? "completed"
-            : "active";
+          const nextStatus = completed ? "completed" : "active";
 
           const updateSession = await supabase
             .from("interview_sessions")

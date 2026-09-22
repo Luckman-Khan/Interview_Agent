@@ -23,6 +23,7 @@ The live flow is:
 - ElevenLabs speech-to-text for recorded answers
 - Redis-backed interview session state
 - Supabase-backed session, question, and report storage
+- LangSmith tracing for blueprint, interview-turn, and report evaluation visibility
 - Dark-theme interview and report experience
 - Vercel Analytics integration
 
@@ -36,6 +37,7 @@ The live flow is:
 - ElevenLabs
 - Supabase
 - Redis (`ioredis`)
+- LangSmith (`langsmith`)
 
 ## Project Structure
 
@@ -59,6 +61,7 @@ src/
       report/generate/route.ts            Final report generation
   lib/
     gemini.ts                             Gemini client and schemas
+    langsmith.ts                          LangSmith tracing helper
     redis.ts                              Redis client
     supabase.ts                           Supabase clients
   types/
@@ -86,12 +89,20 @@ REDIS_URL=rediss://default:your_password@your_host.upstash.io:6379
 
 ELEVENLABS_API_KEY=your_elevenlabs_api_key
 ELEVENLABS_VOICE_ID=your_elevenlabs_voice_id
+
+LANGSMITH_TRACING=false
+LANGSMITH_API_KEY=your_langsmith_api_key
+LANGSMITH_PROJECT=mock-interview-agent-local
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+LANGSMITH_WORKSPACE_ID=
 ```
 
 Notes:
 
 - `GEMINI_MODEL` is optional. The app defaults to `gemini-2.5-flash`.
 - `ELEVENLABS_VOICE_ID` controls the interview voice used by `/api/interview/speak`.
+- Set `LANGSMITH_TRACING=true` only when you want traces sent to LangSmith.
+- `LANGSMITH_WORKSPACE_ID` is only needed if your LangSmith API key is scoped to an organization workspace.
 - Keep `.env.local` out of version control.
 
 ## Setup
@@ -178,6 +189,74 @@ When used, the app:
 - evaluates the finished interview with Gemini
 - stores the report in Supabase
 - returns the structured report to the UI
+
+## LangSmith Evaluation Plan
+
+LangSmith is wired in as the observability and evaluation layer for the AI parts of the prototype.
+
+1. Trace the three critical AI stages:
+   blueprint generation, streamed interview turns, and final report generation.
+
+2. Redact sensitive inputs:
+   raw CV text, job descriptions, transcripts, and candidate answers are not logged as raw LangSmith inputs. The traces store lengths, counts, route metadata, model metadata, and compact output summaries.
+
+3. Use the traces for debugging:
+   in LangSmith, filter by the project name and tags such as `blueprint`, `interview-turn`, and `report` to inspect failures, latency, completion behavior, and report scores.
+
+4. Add structured evaluation datasets later:
+   create LangSmith datasets with sample CV/JD/interview transcript cases, then compare generated blueprints and reports against expected behavior before changing prompts or models.
+
+5. Add online evaluators later:
+   once the prompts stabilize, configure LangSmith online evaluators for JSON validity, report completeness, question quality, and whether the interview asks exactly one question per turn.
+
+## LangSmith Setup
+
+### Local development
+
+1. Create or update `.env.local` from `.env.example`.
+
+2. Add your LangSmith values:
+
+```env
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=ls_your_key_here
+LANGSMITH_PROJECT=mock-interview-agent-local
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+```
+
+3. If your LangSmith key is workspace-scoped, also set:
+
+```env
+LANGSMITH_WORKSPACE_ID=your_workspace_id
+```
+
+4. Restart the dev server after editing `.env.local`.
+
+```bash
+npm run dev
+```
+
+5. Run the app flow and check LangSmith for traces named:
+
+- `generate_interview_blueprint`
+- `stream_interview_turn`
+- `generate_interview_report`
+
+### Vercel deployment
+
+Add these environment variables in Vercel Project Settings -> Environment Variables:
+
+```text
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=ls_your_key_here
+LANGSMITH_PROJECT=mock-interview-agent-production
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+LANGSMITH_WORKSPACE_ID=only_if_required
+```
+
+Use `Production`, `Preview`, and `Development` scopes if you want traces from all deployed environments. Use different `LANGSMITH_PROJECT` names for preview and production if you want cleaner separation.
+
+After adding or changing Vercel environment variables, redeploy the project. Existing deployments do not automatically receive changed environment variables.
 
 ## Current Behaviour Notes
 
