@@ -4,7 +4,7 @@ import { useEffect, useEffectEvent, useRef, useState, useTransition } from "reac
 import { useRouter } from "next/navigation";
 import ReactMarkdown from "react-markdown";
 
-import { toUserFriendlyError } from "@/lib/user-errors";
+import { readJsonResponse, toUserFriendlyError } from "@/lib/user-errors";
 
 type ChatMessage = {
   role: "assistant" | "user";
@@ -92,7 +92,7 @@ export function InterviewClient({
       });
 
       if (!response.ok) {
-        const payload = (await response.json().catch(() => null)) as { error?: string } | null;
+        const payload = await readJsonResponse<{ error?: string }>(response);
         throw new Error(payload?.error ?? "Failed to generate audio.");
       }
 
@@ -199,7 +199,7 @@ export function InterviewClient({
       });
 
       if (!response.ok || !response.body) {
-        const payload = (await response.json().catch(() => null)) as { error?: string } | null;
+        const payload = await readJsonResponse<{ error?: string }>(response);
         throw new Error(payload?.error ?? "Failed to continue interview.");
       }
 
@@ -306,7 +306,7 @@ export function InterviewClient({
         body: formData,
       });
 
-      const payload = (await response.json()) as { text?: string; error?: string };
+        const payload = await readJsonResponse<{ text?: string; error?: string }>(response);
 
       if (!response.ok || !payload.text) {
         throw new Error(payload.error ?? "Failed to transcribe audio.");
@@ -453,7 +453,7 @@ export function InterviewClient({
         body: JSON.stringify({ sessionId }),
       });
 
-      const payload = (await response.json()) as { error?: string };
+      const payload = await readJsonResponse<{ error?: string }>(response);
 
       if (!response.ok) {
         throw new Error(payload.error ?? "Failed to generate report.");

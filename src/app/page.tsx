@@ -3,7 +3,7 @@
 import { useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 
-import { toUserFriendlyError } from "@/lib/user-errors";
+import { readJsonResponse, toUserFriendlyError } from "@/lib/user-errors";
 
 type Stage = "idle" | "uploading" | "blueprint";
 
@@ -99,10 +99,10 @@ export default function HomePage() {
         body: formData,
       });
 
-      const uploadResult = (await uploadResponse.json()) as {
+      const uploadResult = await readJsonResponse<{
         sessionId?: string;
         error?: string;
-      };
+      }>(uploadResponse);
 
       if (!uploadResponse.ok || !uploadResult.sessionId) {
         throw new Error(uploadResult.error ?? "Failed to upload CV.");
@@ -119,9 +119,9 @@ export default function HomePage() {
         signal: AbortSignal.timeout(90_000),
       });
 
-      const blueprintResult = (await blueprintResponse.json()) as {
+      const blueprintResult = await readJsonResponse<{
         error?: string;
-      };
+      }>(blueprintResponse);
 
       if (!blueprintResponse.ok) {
         throw new Error(blueprintResult.error ?? "Failed to generate interview blueprint.");

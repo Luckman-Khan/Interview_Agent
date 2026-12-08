@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { toUserFriendlyError } from "@/lib/user-errors";
+import { readJsonResponse, toUserFriendlyError } from "@/lib/user-errors";
 import type { InterviewReport } from "@/types";
 
 type ReportClientProps = {
@@ -35,7 +35,7 @@ export function ReportClient({ sessionId, jobTitle }: ReportClientProps) {
           body: JSON.stringify({ sessionId }),
         });
 
-        const payload = (await response.json()) as ReportResponse;
+        const payload = await readJsonResponse<ReportResponse>(response);
 
         if (!response.ok || !payload.report) {
           throw new Error(payload.error ?? "Failed to generate report.");

@@ -1,5 +1,21 @@
 type ErrorContext = "startup" | "interview" | "speech" | "report" | "general";
 
+export async function readJsonResponse<T extends Record<string, unknown>>(
+  response: Response,
+) {
+  const body = await response.text();
+
+  if (!body.trim()) {
+    return {} as T;
+  }
+
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    return { error: body.slice(0, 500) } as unknown as T;
+  }
+}
+
 function isResourceLimitError(message: string) {
   return (
     message.includes("quota") ||
@@ -15,11 +31,35 @@ function isResourceLimitError(message: string) {
   );
 }
 
+function isModelAvailabilityError(message: string) {
+  return (
+    message.includes("high demand") ||
+    message.includes("service unavailable") ||
+    message.includes("temporarily unavailable") ||
+    message.includes("model is currently") ||
+    message.includes("overloaded") ||
+    message.includes("status 503") ||
+    message.includes("503 service")
+  );
+}
+
 export function toUserFriendlyError(
   message: string | null | undefined,
   context: ErrorContext = "general",
 ) {
   const normalized = (message ?? "").toLowerCase();
+
+  if (isModelAvailabilityError(normalized)) {
+    if (context === "report") {
+      return "The AI model is experiencing high demand right now. Please try generating your report again shortly.";
+    }
+
+    if (context === "interview") {
+      return "The AI model is experiencing high demand right now. Please try sending your answer again shortly.";
+    }
+
+    return "The AI model is experiencing high demand right now. Please try again shortly.";
+  }
 
   if (isResourceLimitError(normalized)) {
     if (context === "speech") {
