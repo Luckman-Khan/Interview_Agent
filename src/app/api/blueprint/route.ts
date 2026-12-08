@@ -116,8 +116,6 @@ The opening_question must be simple, conversational, and single-topic.`;
           temperature: 0.2,
           responseMimeType: "application/json",
           responseSchema: interviewBlueprintSchema,
-          // @ts-expect-error -- thinkingConfig is supported by Gemini but not yet in SDK types
-          thinkingConfig: { thinkingBudget: 0 },
         },
       }),
   );
