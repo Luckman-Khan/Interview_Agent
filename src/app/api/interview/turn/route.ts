@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { logDetailedError, safeUrlHost } from "@/lib/debug";
-import { getGeminiModel } from "@/lib/gemini";
+import { withGeminiFallback } from "@/lib/gemini";
 import { langSmithMetadata, traceableIfConfigured } from "@/lib/langsmith";
 import { ensureRedisConnection } from "@/lib/redis";
 import { getSupabaseServerClient } from "@/lib/supabase";
@@ -206,8 +206,6 @@ CORE INTERVIEWING PRINCIPLES (CRITICAL FOR NATURAL CONVERSATIONAL FLOW):
    - This interview is converted into voice audio via text-to-speech. Keep your response in pure, fluid conversational prose.
    - Do NOT use markdown headers (###), bullet points, numbered lists, or bold asterisks (**).`;
 
-    const model = getGeminiModel(systemPrompt);
-
     let fullResponse = "";
 
     const responseStream = new ReadableStream({
@@ -215,15 +213,19 @@ CORE INTERVIEWING PRINCIPLES (CRITICAL FOR NATURAL CONVERSATIONAL FLOW):
         const encoder = new TextEncoder();
 
         try {
-          const streamResult = await model.generateContentStream({
-            contents: conversationForPrompt.map((message) => ({
-              role: message.role === "assistant" ? "model" : "user",
-              parts: [{ text: message.content }],
-            })),
-            generationConfig: {
-              maxOutputTokens: 1000,
-            },
-          });
+          const { result: streamResult } = await withGeminiFallback(
+            systemPrompt,
+            (model) =>
+              model.generateContentStream({
+                contents: conversationForPrompt.map((message) => ({
+                  role: message.role === "assistant" ? "model" : "user",
+                  parts: [{ text: message.content }],
+                })),
+                generationConfig: {
+                  maxOutputTokens: 1000,
+                },
+              }),
+          );
 
           for await (const chunk of streamResult.stream) {
             const text = chunk.text();

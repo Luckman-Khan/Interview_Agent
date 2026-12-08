@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { logDetailedError, safeUrlHost } from "@/lib/debug";
-import { getGeminiModel, interviewReportSchema } from "@/lib/gemini";
+import { interviewReportSchema, withGeminiFallback } from "@/lib/gemini";
 import { langSmithMetadata, textStats, traceableIfConfigured } from "@/lib/langsmith";
 import { ensureRedisConnection } from "@/lib/redis";
 import { getSupabaseServerClient } from "@/lib/supabase";
@@ -45,9 +45,8 @@ async function generateReport(
   transcript: string,
   conciseMode = false,
 ) {
-  const model = getGeminiModel(
-    "You are an expert HR analyst evaluating interview performance. Return valid JSON only.",
-  );
+  const systemInstruction =
+    "You are an expert HR analyst evaluating interview performance. Return valid JSON only.";
 
   const prompt = conciseMode
     ? `Job Description Summary:
@@ -89,15 +88,19 @@ Evaluate the candidate and return compact JSON with exactly these fields:
 
 Keep the JSON concise and do not include markdown.`;
 
-  const response = await model.generateContent({
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
-    generationConfig: {
-      maxOutputTokens: conciseMode ? 1024 : 1800,
-      temperature: 0.2,
-      responseMimeType: "application/json",
-      responseSchema: interviewReportSchema,
-    },
-  });
+  const { result: response } = await withGeminiFallback(
+    systemInstruction,
+    (model) =>
+      model.generateContent({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+          maxOutputTokens: conciseMode ? 1024 : 1800,
+          temperature: 0.2,
+          responseMimeType: "application/json",
+          responseSchema: interviewReportSchema,
+        },
+      }),
+  );
 
   return JSON.parse(extractJsonPayload(response.response.text())) as InterviewReport;
 }

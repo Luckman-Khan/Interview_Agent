@@ -79,7 +79,12 @@ Create a `.env.local` file in the project root.
 
 ```env
 GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_API_KEY_PRIMARY=your_primary_gemini_api_key
+GEMINI_API_KEY_FALLBACK=your_fallback_gemini_api_key
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
+GEMINI_RETRY_ATTEMPTS=1
+GEMINI_RETRY_BASE_DELAY_MS=500
 
 NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
@@ -99,7 +104,11 @@ LANGSMITH_WORKSPACE_ID=
 
 Notes:
 
-- `GEMINI_MODEL` is optional. The app defaults to `gemini-2.5-flash`.
+- `GEMINI_API_KEY_PRIMARY` and `GEMINI_API_KEY_FALLBACK` are optional. For backward compatibility, `GEMINI_API_KEY` is used as the primary key when `GEMINI_API_KEY_PRIMARY` is empty.
+- The app tries each configured key and then the fallback model. Keys are never sent to the browser or LangSmith.
+- `GEMINI_MODEL` is optional. The app defaults to `gemini-3.8-flash`.
+- Gemini requests retry transient `429`, `5xx`, overload, and high-demand errors before switching to `GEMINI_FALLBACK_MODEL`.
+- `GEMINI_RETRY_ATTEMPTS` controls retries per model, and `GEMINI_RETRY_BASE_DELAY_MS` controls the exponential backoff base delay.
 - `ELEVENLABS_VOICE_ID` controls the interview voice used by `/api/interview/speak`.
 - Set `LANGSMITH_TRACING=true` only when you want traces sent to LangSmith.
 - `LANGSMITH_WORKSPACE_ID` is only needed if your LangSmith API key is scoped to an organization workspace.

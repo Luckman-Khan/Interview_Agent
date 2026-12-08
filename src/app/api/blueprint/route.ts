@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { logDetailedError, safeUrlHost } from "@/lib/debug";
-import { getGeminiModel, interviewBlueprintSchema } from "@/lib/gemini";
+import { interviewBlueprintSchema, withGeminiFallback } from "@/lib/gemini";
 import { langSmithMetadata, textStats, traceableIfConfigured } from "@/lib/langsmith";
 import { ensureRedisConnection } from "@/lib/redis";
 import { getSupabaseServerClient } from "@/lib/supabase";
@@ -64,10 +64,8 @@ async function generateBlueprint(
   jdText: string,
   conciseMode = false,
 ) {
-  const model = getGeminiModel(
-    "You are an expert technical interviewer preparing a structured job interview blueprint. Return valid JSON only.",
-    "gemini-3.1-flash-lite",
-  );
+  const systemInstruction =
+    "You are an expert technical interviewer preparing a structured job interview blueprint. Return valid JSON only.";
 
   const prompt = conciseMode
     ? `Candidate CV Summary:
@@ -108,17 +106,21 @@ Generate a compact interview blueprint as JSON with exactly these fields:
 Keep the JSON concise and do not include markdown.
 The opening_question must be simple, conversational, and single-topic.`;
 
-  const streamResult = await model.generateContentStream({
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
-    generationConfig: {
-      maxOutputTokens: conciseMode ? 1024 : 2048,
-      temperature: 0.2,
-      responseMimeType: "application/json",
-      responseSchema: interviewBlueprintSchema,
-      // @ts-expect-error -- thinkingConfig is supported by Gemini 2.5 but not yet in SDK types
-      thinkingConfig: { thinkingBudget: 0 },
-    },
-  });
+  const { result: streamResult } = await withGeminiFallback(
+    systemInstruction,
+    (model) =>
+      model.generateContentStream({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+          maxOutputTokens: conciseMode ? 1024 : 2048,
+          temperature: 0.2,
+          responseMimeType: "application/json",
+          responseSchema: interviewBlueprintSchema,
+          // @ts-expect-error -- thinkingConfig is supported by Gemini but not yet in SDK types
+          thinkingConfig: { thinkingBudget: 0 },
+        },
+      }),
+  );
 
   let fullText = "";
   for await (const chunk of streamResult.stream) {
@@ -140,7 +142,7 @@ const generateBlueprintWithTrace = traceableIfConfigured(generateBlueprint, {
   metadata: langSmithMetadata({
     route: "/api/blueprint",
     provider: "google",
-    model: "gemini-3.1-flash-lite",
+    model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
   }),
   processInputs: (inputs) => {
     const [cvText, jdText, conciseMode] = inputs.args;
